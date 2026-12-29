@@ -131,3 +131,15 @@ prefill 2,035-2,042 t/s. Prompt-dependent: a code-reasoning prompt showed 14% ac
 (drafter struggles) - acceptance varies by task, not by the patch.
 CAVEAT: a control component update (0.1.94+) overwrites this file - re-apply the patch
 (10 lines, in this tree's history and FINDINGS.md).
+
+## kv_swa=q8_0 APPLIED to the 512k launcher (2026-12-29 night)
+
+Launcher now passes `--set kv_swa=q8_0` (strata launch advanced setting; verified in the engine
+ready line). Motivation: park-cache thrash above ~230k-token conversations (see "reused 0"
+analysis) - SWA fp16 KV is the bulk of parked bytes.
+
+Matched A/B (30k ctx, 800 tok, temp 0): decode 466.7/468.1 t/s (fp16: 476.0/477.2 - within
+noise), acceptance 93.4% vs 93.5% (identical), prefill 2,006-2,009 t/s (slightly better).
+q8_0 SWA is effectively transparent on these metrics; park bytes for a 450k conversation drop
+from ~5.3 GiB to ~3.3 GiB, inside the park budget. Short-ctx technical prompts still show
+14-18% acceptance - prompt difficulty, unchanged by the quant.
