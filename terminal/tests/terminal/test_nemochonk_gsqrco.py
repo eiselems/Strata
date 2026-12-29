@@ -31,9 +31,9 @@ GB10 = {"index": 0, "name": "NVIDIA GB10", "arch": "121", "uma": True}
 STRIX_HALO = {"index": 0, "name": "AMD Radeon 8060S", "arch": "gfx1151", "uma": True}
 
 EXPECTED_META = {
-    "GSQ-2.75": ("NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf", 34_051_706_368, 31.71, 2.36, 1.50, 27.86),
-    "GSQ-3.0": ("NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf", 37_009_231_360, 34.47, 2.48, 1.50, 30.49),
-    "GSQ-3.25": ("NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf", 39_965_122_048, 37.22, 2.56, 1.50, 33.16),
+    "GSQ-2.75": ("NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf", 34_051_706_464, 31.71, 2.36, 1.50, 27.86),
+    "GSQ-3.0": ("NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf", 37_009_231_456, 34.47, 2.48, 1.50, 30.49),
+    "GSQ-3.25": ("NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf", 39_965_122_144, 37.22, 2.56, 1.50, 33.16),
 }
 
 

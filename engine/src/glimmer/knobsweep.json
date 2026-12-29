@@ -1,0 +1,76 @@
+{
+  "baseline": {
+    "5k": {
+      "prompt": 4992,
+      "cached": 140,
+      "prefill_tps": 1486.2,
+      "decode_tps": 65.3,
+      "gen": 500,
+      "draft": "261/3524"
+    },
+    "50k": {
+      "prompt": 50115,
+      "cached": 0,
+      "prefill_tps": 1381.6,
+      "decode_tps": 60.6,
+      "gen": 500,
+      "draft": "267/3430"
+    }
+  },
+  "sm86_int8_prefill": {
+    "5k": {
+      "prompt": 4953,
+      "prefill_tps": 1834.5,
+      "decode_tps": 67.3,
+      "draft": "272/3384"
+    },
+    "50k": {
+      "prompt": 49858,
+      "prefill_tps": 1762.9,
+      "decode_tps": 63.0,
+      "draft": "277/3312"
+    }
+  },
+  "int8_plus_batchsync_tappinned": {
+    "5k": {
+      "prompt": 4929,
+      "prefill_tps": 1835.3,
+      "decode_tps": 70.3,
+      "draft": "281/3230"
+    },
+    "50k": {
+      "prompt": 49932,
+      "prefill_tps": 1761.7,
+      "decode_tps": 58.2,
+      "draft": "258/3570"
+    },
+    "50k_repeat": [
+      {
+        "prompt": 47688,
+        "prefill_tps": 1783.8,
+        "decode_tps": 75.8,
+        "draft": "313/2746"
+      },
+      {
+        "prompt": 47654,
+        "prefill_tps": 1783.1,
+        "decode_tps": 58.1,
+        "draft": "256/3593"
+      }
+    ]
+  },
+  "final_config_via_service": {
+    "5k": {
+      "prompt": 4955,
+      "prefill_tps": 1836.2,
+      "decode_tps": 67.6,
+      "draft": "272/3359"
+    },
+    "50k": {
+      "prompt": 50117,
+      "prefill_tps": 1760.6,
+      "decode_tps": 58.2,
+      "draft": "258/3572"
+    }
+  }
+}

@@ -28,6 +28,7 @@
 #include "glimmer_kv_pool.hpp"
 #include "glimmer_mxfp8_prefill.cuh"
 #include "glimmer_nvfp4_prefill.cuh"
+#include "glimmer_park_slots.hpp"
 #include "glimmer_planner.hpp"
 #include "glimmer_prefill70.cuh"
 #include "glimmer_runtime_flags.hpp"
@@ -255,6 +256,74 @@ struct PinnedBuf {
     T* get() const { return ptr; }
     size_t count() const { return count_; }
     explicit operator bool() const { return ptr != nullptr; }
+};
+
+// Host memory for one parked conversation (--park-conversations): pinned while the driver grants it, so its copy
+// stays off the critical path, and pageable otherwise. An engine that cannot allocate this does not fail: the
+// conversation is then not parked.
+class ParkBuffer {
+public:
+    ParkBuffer() = default;
+    ParkBuffer(ParkBuffer&& o) noexcept
+        : pin_(o.pin_), raw_(o.raw_), cap_(o.cap_) { o.pin_ = nullptr; o.raw_ = nullptr; o.cap_ = 0; }
+    ParkBuffer& operator=(ParkBuffer&& o) noexcept {
+        if (this != &o) {
+            release();
+            pin_ = o.pin_;
+            raw_ = o.raw_;
+            cap_ = o.cap_;
+            o.pin_ = nullptr;
+            o.raw_ = nullptr;
+            o.cap_ = 0;
+        }
+        return *this;
+    }
+    ParkBuffer(const ParkBuffer&) = delete;
+    ParkBuffer& operator=(const ParkBuffer&) = delete;
+    ~ParkBuffer() { release(); }
+
+    static size_t rounded(size_t bytes) noexcept {
+        constexpr size_t kRound = 256ull << 20;
+        return ((bytes + kRound - 1) / kRound) * kRound;
+    }
+
+    // Room for at least `bytes`, rounded up so that a conversation that grows does not need a new one every turn.
+    // `try_pin` turns false for the rest of the run once the driver refuses pinned memory. The old allocation is
+    // released before the replacement is made, so growing never holds two buffers at once.
+    bool ensure(size_t bytes, bool& try_pin) {
+        if (cap_ >= bytes) return true;
+        const size_t want = rounded(bytes);
+        release();
+        if (try_pin) {
+            if (cudaHostAlloc(&pin_, want, cudaHostAllocPortable) == cudaSuccess) {
+                cap_ = want;
+                return true;
+            }
+            (void)cudaGetLastError();
+            try_pin = false;
+        }
+        raw_ = static_cast<uint8_t*>(std::malloc(want));
+        if (!raw_) return false;
+        cap_ = want;
+        return true;
+    }
+
+    uint8_t* get() const noexcept { return pin_ ? pin_ : raw_; }
+    size_t capacity() const noexcept { return cap_; }
+    void reset() noexcept { release(); }
+
+private:
+    void release() {
+        if (pin_) cudaFreeHost(pin_);
+        std::free(raw_);
+        pin_ = nullptr;
+        raw_ = nullptr;
+        cap_ = 0;
+    }
+
+    uint8_t* pin_ = nullptr;
+    uint8_t* raw_ = nullptr;
+    size_t cap_ = 0;
 };
 
 // Zero-copy host-mapped memory buffer for spilled global NoPE KV layers (0 bytes VRAM).
@@ -1484,6 +1553,20 @@ struct GlimmerEngine::Impl {
     int64_t target_swa_oldest = 0;
     int64_t draft_kv_oldest = 0;
     int64_t draft_kv_valid_from = 0;
+    // How long the prompt of the conversation the solo K/V holds was (0: none). A request that repeats less than
+    // this overwrites history; one that repeats all of it only leaves out the reply.
+    int solo_last_prompt_len = 0;
+
+    // Parked conversations (opt-in, --park-conversations N: one GPU and --parallel 1): copies of up to N other
+    // conversations' solo K/V in host RAM. A request that continues one of them puts it back instead of reading it.
+    ParkSlots park_slots;
+    std::vector<ParkBuffer> park_bufs;        // [slots]: one buffer per slot, reused directly
+    std::vector<uint8_t> solo_kv_on_host;     // [n_layers]: 1 = this layer's solo K/V is host-mapped memory
+    bool park_pin_ok = true;                  // pinned host memory could still be allocated
+    uint64_t park_clock = 0;                  // counts parks and put-backs: the least recently used slot gives way
+    int park_evictions = 0;
+    static constexpr size_t kParkMemoryBudget = 10ull << 30;  // hard cap on all parked conversation buffers
+    size_t park_budget_bytes = kParkMemoryBudget;
 
     // Dual-GPU synchronization & staging
     PinnedBuf<float> h_stage_res;
@@ -2607,12 +2690,14 @@ struct GlimmerEngine::Impl {
                 w.cache_v8.resize(static_cast<size_t>(cfg.n_layers), nullptr);
                 w.vmm_k.resize(static_cast<size_t>(cfg.n_layers));
                 w.vmm_v.resize(static_cast<size_t>(cfg.n_layers));
+                solo_kv_on_host.resize(static_cast<size_t>(cfg.n_layers), 0u);
 
                 for (int l = 0; l < cfg.n_layers; ++l) {
                     if (model.layers[l].device != d) continue;
                     const bool is_full = (cfg.sw_pattern[l] == 0);
                     const int g_idx = global_layer_idx[static_cast<size_t>(l)];
                     const bool spill_to_host = is_full && (g_idx >= kv_resident_layers) && (can_map_host_kv != 0);
+                    solo_kv_on_host[static_cast<size_t>(l)] = spill_to_host ? 1u : 0u;
                     const KvMode lkv = is_full ? global_kv_mode : swa_kv_mode;
                     const size_t rb = is_full ? global_row_bytes : swa_row_bytes;
                     const int cap = is_full ? max_ctx : target_swa_alloc_cap;
@@ -2760,6 +2845,21 @@ struct GlimmerEngine::Impl {
         // 10c. Automatic lossless VRAM-headroom IQ* -> R4 TC-tile repacking (zero env vars, dynamically evictable).
         repack_model_iq_headroom(plan.arch);
 
+        // 10d. Parked conversations (opt-in): only the solo K/V of one GPU is copied out and back. The copy is the
+        // whole of each sliding-window ring, which exists only for a window shorter than the context.
+        if (options.parked_conversations > 0) {
+            bool has_swa = false;
+            for (int l = 0; l < model.cfg.n_layers && !has_swa; ++l) has_swa = model.cfg.sw_pattern[l] != 0;
+            if (paged_batch_active || model.num_gpus != 1) {
+                std::fprintf(stderr, "[glimmer] --park-conversations needs one GPU and --parallel 1; off\n");
+            } else if (has_swa && target_swa_ring_cap <= 0) {
+                std::fprintf(stderr, "[glimmer] --park-conversations needs a sliding window shorter than the context; off\n");
+            } else {
+                park_slots = ParkSlots(options.parked_conversations);
+                park_bufs.resize(static_cast<size_t>(options.parked_conversations));
+            }
+        }
+
         // 11. Populate EngineRuntimeInfo diagnostic summary.
         rt_info.arch_class = glimmer_arch_name(plan.arch);
         rt_info.global_kv_name = kv_mode_name(global_kv_mode);
@@ -2781,7 +2881,7 @@ struct GlimmerEngine::Impl {
         }
         std::fprintf(stderr,
                      "[glimmer] ready: arch=%s kv_global=%s(res=%d/%d,host_mib=%.1f) kv_swa=%s ctx=%d parallel=%d chunk=%d swa_ring=%d "
-                     "draft=%d(host_sel=%d,ring=%d) suffix=%d fp8_pf=%d nvfp4_pf=%d tile_mib=%zu bp_head=%d gpu_emb=%d cpu_ffn=%d/%d paged_pages=%lld\n",
+                     "draft=%d(host_sel=%d,ring=%d) suffix=%d fp8_pf=%d nvfp4_pf=%d tile_mib=%zu bp_head=%d gpu_emb=%d cpu_ffn=%d/%d paged_pages=%lld park=%d\n",
                      rt_info.arch_class.c_str(), rt_info.global_kv_name.c_str(),
                      kv_resident_layers, n_global_layers,
                      static_cast<double>(ws[0].host_kv_bytes + (model.num_gpus > 1 ? ws[1].host_kv_bytes : 0u)) / (1024.0 * 1024.0),
@@ -2792,7 +2892,8 @@ struct GlimmerEngine::Impl {
                      rt_info.fp8_prefill_active ? 1 : 0, use_nvfp4_prefill ? 1 : 0,
                      ws[0].tile_deq_pool_bytes / (1024u * 1024u), use_bitplane_head ? 1 : 0,
                      can_gpu_embed() ? 1 : 0, rt_info.cpu_ffn_layers_split,
-                     rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages));
+                     rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages),
+                     park_slots.capacity());
         // 12. Pre-build CUDA Conditional Graph Speculative Loop once at load() so the first request
         //     gets zero capture/instantiation overhead inside decode_s.
         if (condloop::available() && model.df_cfg.enabled && !has_cpu_ffn &&
@@ -6116,6 +6217,384 @@ struct GlimmerEngine::Impl {
         kv_mapped_tokens = target_tokens;
     }
 
+    // ---- Parked conversations: the solo K/V of a conversation copied to host RAM and put back ----
+
+    bool park_supported() const noexcept { return park_slots.capacity() > 0; }
+
+    // Whether the solo path keeps a reuse of `cached` leading tokens of a prompt of `n_prompt` tokens, given
+    // where the two rings begin: the sliding-window ring and the draft model's ring keep only the newest tokens,
+    // and both must still reach the first token that is read again.
+    bool solo_reuse_kept(int cached, int n_prompt, int64_t swa_oldest, int64_t draft_oldest,
+                         int64_t draft_valid_from) const {
+        if (cached <= 0) return false;
+        if (target_swa_ring_cap > 0 && swa_oldest > 0 &&
+            std::max<int64_t>(0, static_cast<int64_t>(cached) + 1 - target_sw_win) < swa_oldest) {
+            return false;
+        }
+        if (model.df_cfg.enabled) {
+            const int64_t earliest_df = (draft_sw_win > 0)
+                ? std::max<int64_t>(0, static_cast<int64_t>(n_prompt) + model.df_cfg.block_size - draft_sw_win)
+                : 0;
+            if (earliest_df < std::max(draft_oldest, draft_valid_from)) return false;
+        }
+        return true;
+    }
+
+    size_t park_draft_ring_bytes() const {
+        const auto& dc = model.df_cfg;
+        return static_cast<size_t>(draft_kv_alloc_cap) * static_cast<size_t>(dc.n_kv) *
+               static_cast<size_t>(dc.head_dim) * sizeof(__half);
+    }
+
+    bool park_has_draft_ring() const { return model.df_cfg.enabled && !ws[model.draft_device].df_cache_k.empty(); }
+
+    // Bytes of a copy of a conversation whose solo K/V is valid for `held` tokens: per layer its K and V (the
+    // `held` rows of a global layer, the whole ring of a sliding-window one), then the draft model's ring.
+    size_t park_bytes(int held) const {
+        const auto& cfg = model.cfg;
+        const size_t global_rb = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
+        const size_t swa_rb = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        size_t bytes = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            bytes += 2u * ((cfg.sw_pattern[l] == 0) ? static_cast<size_t>(held) * global_rb
+                                                    : static_cast<size_t>(target_swa_alloc_cap) * swa_rb);
+        }
+        if (park_has_draft_ring()) {
+            bytes += 2u * park_draft_ring_bytes() * static_cast<size_t>(model.df_cfg.n_layers);
+        }
+        return bytes;
+    }
+
+    // Copies that K/V between the device and `buf`, a copy of a conversation valid for `held` tokens: out when
+    // `to_host`, else back, the first `rows` global rows of it (the prompt repeats them; the rest is read again).
+    // False: a copy failed, and a K/V that was being put back is then not whole.
+    bool park_copy(ParkBuffer& buf, int held, int rows, bool to_host) {
+        const auto& cfg = model.cfg;
+        const size_t global_rb = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
+        const size_t swa_rb = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        uint8_t* blob = buf.get();
+        size_t off = 0;
+        bool ok = true;
+        auto seg = [&](int d, void* dev, bool on_host, size_t segment, size_t bytes) {
+            uint8_t* host = blob + off;
+            off += segment;
+            if (!ok || bytes == 0) return;
+            if (on_host) {
+                if (to_host) std::memcpy(host, dev, bytes);
+                else std::memcpy(dev, host, bytes);
+                return;
+            }
+            (void)cudaSetDevice(d);
+            const cudaError_t e = cudaMemcpyAsync(to_host ? host : dev, to_host ? dev : host, bytes,
+                                                  to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice,
+                                                  ws[d].stream);
+            if (e != cudaSuccess) {
+                (void)cudaGetLastError();
+                ok = false;
+            }
+        };
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const int d = model.layers[l].device;
+            const bool full = cfg.sw_pattern[l] == 0;
+            const KvMode m = full ? global_kv_mode : swa_kv_mode;
+            const size_t rb = full ? global_rb : swa_rb;
+            const size_t ring = full ? static_cast<size_t>(held) : static_cast<size_t>(target_swa_alloc_cap);
+            const size_t bytes = full ? static_cast<size_t>(rows) * rb : ring * rb;
+            const bool on_host = !solo_kv_on_host.empty() && solo_kv_on_host[static_cast<size_t>(l)] != 0;
+            DeviceWorkspace& w = ws[d];
+            void* k = (m == KvMode::Fp16) ? static_cast<void*>(w.cache_k[l]) : static_cast<void*>(w.cache_k8[l]);
+            void* v = (m == KvMode::Fp16) ? static_cast<void*>(w.cache_v[l]) : static_cast<void*>(w.cache_v8[l]);
+            seg(d, k, on_host, ring * rb, bytes);
+            seg(d, v, on_host, ring * rb, bytes);
+        }
+        if (park_has_draft_ring()) {
+            const int d = model.draft_device;
+            const size_t ring = park_draft_ring_bytes();
+            for (int l = 0; l < model.df_cfg.n_layers; ++l) {
+                seg(d, ws[d].df_cache_k[static_cast<size_t>(l)], false, ring, ring);
+                seg(d, ws[d].df_cache_v[static_cast<size_t>(l)], false, ring, ring);
+            }
+        }
+        for (int d = 0; d < model.num_gpus && ok; ++d) {
+            (void)cudaSetDevice(d);
+            if (cudaStreamSynchronize(ws[d].stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
+    size_t park_reserved_bytes() const noexcept {
+        size_t bytes = 0;
+        for (const auto& b : park_bufs) bytes += b.capacity();
+        return bytes;
+    }
+
+    // Frees the slot's buffer and forgets its parked conversation. Used for budget evictions and failures.
+    void park_drop_slot(int slot) {
+        if (slot < 0 || static_cast<size_t>(slot) >= park_bufs.size()) return;
+        park_slots.drop(slot);
+        park_bufs[static_cast<size_t>(slot)].reset();
+    }
+
+    // One line per park, put-back and refusal, in the shape every Strata engine's conversation cache logs
+    // (serve/server.py ConvCacheLog reads them for the Monitor card and /metrics). `bytes` is every reserved
+    // parked buffer, not just the occupied slots.
+    void park_log(const char* event, int tokens, double ms, const char* why) {
+        const size_t bytes = park_reserved_bytes();
+        std::fprintf(stderr, "[glimmer] conversation cache: %s %d tokens%s in %.1f ms; parked=%d bytes=%zu evictions=%d\n",
+                     event, tokens, why ? why : "", ms, park_slots.count(), bytes, park_evictions);
+    }
+
+    // Makes `slot` ready to receive a copy of `bytes`: drops whatever conversation the slot held, releases its old
+    // buffer before growing (so memory never doubles), and evicts least-recently-used other parked conversations
+    // when the new capacity would exceed park_budget_bytes. `protect` (the slot about to be restored) is never
+    // evicted. False leaves the slot unusable for this copy; `why` says whether the budget or the allocator refused.
+    bool park_prepare_slot(int slot, size_t bytes, int protect, const char*& why) {
+        why = nullptr;
+        if (slot < 0 || static_cast<size_t>(slot) >= park_bufs.size()) {
+            why = " (no free slot)";
+            return false;
+        }
+        const size_t need = ParkBuffer::rounded(bytes);
+        if (need > park_budget_bytes) {
+            why = " (over the parked conversation memory budget)";
+            return false;
+        }
+        ParkBuffer& dst = park_bufs[static_cast<size_t>(slot)];
+        if (dst.capacity() >= need) {
+            if (park_slots.valid(slot)) {
+                ++park_evictions;
+                park_slots.drop(slot);
+            }
+            return true;
+        }
+        // Check whether even evicting every other unprotected slot can make room before touching anything.
+        size_t reserved_other = 0;
+        size_t evictable = 0;
+        for (int s = 0; s < static_cast<int>(park_bufs.size()); ++s) {
+            if (s == slot) continue;
+            const size_t cap = park_bufs[static_cast<size_t>(s)].capacity();
+            reserved_other += cap;
+            if (s != protect) evictable += cap;
+        }
+        if (reserved_other - evictable + need > park_budget_bytes) {
+            why = " (over the parked conversation memory budget)";
+            return false;
+        }
+        if (park_slots.valid(slot)) {
+            ++park_evictions;
+            park_slots.drop(slot);
+        }
+        while (reserved_other + need > park_budget_bytes) {
+            int victim = -1;
+            uint64_t victim_used = 0;
+            for (int s = 0; s < static_cast<int>(park_bufs.size()); ++s) {
+                if (s == slot || s == protect || park_bufs[static_cast<size_t>(s)].capacity() == 0) continue;
+                const uint64_t used = park_slots.valid(s) ? park_slots.at(s).used : 0;
+                if (victim < 0 || used < victim_used) {
+                    victim = s;
+                    victim_used = used;
+                }
+            }
+            if (victim < 0) break;
+            const size_t freed = park_bufs[static_cast<size_t>(victim)].capacity();
+            if (park_slots.valid(victim)) ++park_evictions;
+            park_drop_slot(victim);
+            reserved_other -= freed;
+        }
+        if (reserved_other + need > park_budget_bytes) {
+            why = " (over the parked conversation memory budget)";
+            dst.reset();
+            return false;
+        }
+        dst.reset();                                      // free before allocating the replacement
+        if (!dst.ensure(bytes, park_pin_ok)) {
+            why = " (no host memory for a copy)";
+            dst.reset();
+            return false;
+        }
+        return true;
+    }
+
+    // Records the parked conversation in a slot whose buffer already holds its copy (eviction was counted when
+    // the slot was prepared).
+    void park_install_meta(int slot, ParkSlots::Parked&& p) {
+        park_slots.install(slot, std::move(p.tokens), p.last_prompt_len, p.swa_oldest, p.draft_oldest,
+                           p.draft_valid_from, ++park_clock);
+    }
+
+    ParkSlots::Parked park_live_state() const {
+        return ParkSlots::Parked{cached_prompt, solo_last_prompt_len, target_swa_oldest, draft_kv_oldest,
+                                 draft_kv_valid_from, 0};
+    }
+
+    // A copy of the live conversation goes to a slot (`prefer`, `protect` as in ParkSlots::place). The solo K/V
+    // itself is left as it is: the request that made room for it still reads from what it repeats.
+    bool park_live_to(int prefer, int protect) {
+        const int held = static_cast<int>(cached_prompt.size());
+        if (prefer < 0) {
+            const int own = park_slots.own_slot(cached_prompt);
+            if (own >= 0 && own != protect) prefer = own;
+        }
+        const int slot = park_slots.place(prefer, protect);
+        if (slot < 0) {
+            park_log("skipped", held, 0.0, " (no free slot)");
+            return false;
+        }
+        const char* why = nullptr;
+        if (!park_prepare_slot(slot, park_bytes(held), protect, why)) {
+            park_log("skipped", held, 0.0, why);
+            return false;
+        }
+        const double t0 = now_sec();
+        if (!park_copy(park_bufs[static_cast<size_t>(slot)], held, held, /*to_host=*/true)) {
+            park_drop_slot(slot);
+            park_log("skipped", held, (now_sec() - t0) * 1000.0, " (the copy failed)");
+            return false;
+        }
+        park_install_meta(slot, park_live_state());
+        park_log("parked", held, (now_sec() - t0) * 1000.0, nullptr);
+        return true;
+    }
+
+    // Puts a parked conversation back into the solo K/V: the first `rows` of its tokens, which the prompt repeats
+    // (the rest of it is read again). The copy stays parked.
+    bool park_put_back(int slot, int rows) {
+        if (!park_slots.valid(slot)) return false;
+        const ParkSlots::Parked& p = park_slots.at(slot);
+        const int held = static_cast<int>(p.tokens.size());
+        const double t0 = now_sec();
+        if (!park_copy(park_bufs[static_cast<size_t>(slot)], held, rows, /*to_host=*/false)) {
+            // Part of the solo K/V is another conversation's now: nothing of it may be reused.
+            invalidate_cache();
+            park_log("skipped", rows, (now_sec() - t0) * 1000.0, " (the copy back failed)");
+            return false;
+        }
+        cached_prompt.assign(p.tokens.begin(), p.tokens.begin() + rows);
+        solo_last_prompt_len = p.last_prompt_len;
+        target_swa_oldest = p.swa_oldest;
+        draft_kv_oldest = p.draft_oldest;
+        draft_kv_valid_from = p.draft_valid_from;
+        kv_valid_end = rows;
+        kv_corrupted = false;
+        park_slots.touch(slot, ++park_clock);
+        park_log("restored", rows, (now_sec() - t0) * 1000.0, nullptr);
+        return true;
+    }
+
+    // What a prompt needs before it is read on the solo path: the conversation it continues longest is the one the
+    // solo K/V holds, and the one it holds now is parked first when the prompt overwrites more of it than its reply.
+    void solo_park_select(const std::vector<int32_t>& prompt) {
+        const bool live_ok = !kv_corrupted && !cached_prompt.empty();
+        ParkSlots::Choice c = park_slots.choose(prompt, live_ok ? &cached_prompt : nullptr, solo_last_prompt_len);
+        if (c.restore_slot >= 0) {
+            // A prompt that goes back behind where the parked conversation's rings begin would put it back only to
+            // read it again whole.
+            const ParkSlots::Parked& p = park_slots.at(c.restore_slot);
+            if (!solo_reuse_kept(c.restore_tokens, static_cast<int>(prompt.size()), p.swa_oldest, p.draft_oldest,
+                                 p.draft_valid_from)) {
+                park_log("skipped", c.restore_tokens, 0.0, " (its rings no longer reach this prompt)");
+                c.restore_slot = -1;
+                c.restore_tokens = 0;
+                c.replace_slot = -1;
+            }
+        }
+        if (!c.keep_live) {
+            if (c.restore_slot >= 0) park_put_back(c.restore_slot, c.restore_tokens);
+            return;
+        }
+        // The copy of the live conversation goes first: a put-back overwrites the solo K/V.
+        ParkSlots::Parked live = park_live_state();
+        const int held = static_cast<int>(live.tokens.size());
+        const int restore = c.restore_slot;
+        // Prefer the slot holding an earlier turn of the live conversation itself: replacing that stale copy
+        // evicts nothing another conversation uses. When the prompt holds all of the restored conversation, its
+        // slot is the next natural home for the live copy.
+        const int own = park_slots.own_slot(live.tokens);
+        int prefer = -1;
+        if (own >= 0 && own != restore) prefer = own;
+        else if (c.replace_slot == restore) prefer = restore;
+        int slot = park_slots.place(prefer, restore);
+        if (slot < 0) {
+            if (restore >= 0) park_put_back(restore, c.restore_tokens);
+            park_log("skipped", held, 0.0, " (no free slot)");
+            return;
+        }
+        if (slot == restore) {
+            // One slot only: the same buffer holds the conversation to restore and must receive the live copy.
+            // Stage the live copy in a temporary buffer, put the parked conversation back, then hand the buffer
+            // over. The peak (both buffers) is admitted under the same hard budget.
+            const size_t need = ParkBuffer::rounded(park_bytes(held));
+            if (park_reserved_bytes() + need > park_budget_bytes) {
+                // No room for a transient second buffer: use another slot if there is one, reading the restore
+                // copy before replacing its slot below.
+                const int alt = park_slots.place(-1, restore);
+                if (alt >= 0 && alt != restore) {
+                    slot = alt;
+                } else {
+                    if (restore >= 0) park_put_back(restore, c.restore_tokens);
+                    park_log("skipped", held, 0.0, " (over the parked conversation memory budget)");
+                    return;
+                }
+            }
+            if (slot == restore) {
+              ParkBuffer tmp;
+              if (!tmp.ensure(park_bytes(held), park_pin_ok)) {
+                  if (restore >= 0) park_put_back(restore, c.restore_tokens);
+                  park_log("skipped", held, 0.0, " (no host memory for a copy)");
+                  return;
+              }
+              const double t0 = now_sec();
+              if (!park_copy(tmp, held, held, /*to_host=*/true)) {
+                  tmp.reset();
+                  if (restore >= 0) park_put_back(restore, c.restore_tokens);
+                  park_log("skipped", held, (now_sec() - t0) * 1000.0, " (the copy failed)");
+                  return;
+              }
+              if (restore >= 0) park_put_back(restore, c.restore_tokens);
+              if (park_slots.valid(slot)) ++park_evictions;
+              park_bufs[static_cast<size_t>(slot)] = std::move(tmp);
+              park_install_meta(slot, std::move(live));
+              park_log("parked", held, (now_sec() - t0) * 1000.0, nullptr);
+              return;
+            }
+        }
+        const char* why = nullptr;
+        if (!park_prepare_slot(slot, park_bytes(held), restore, why)) {
+            if (restore >= 0) park_put_back(restore, c.restore_tokens);
+            park_log("skipped", held, 0.0, why);
+            return;
+        }
+        const double t0 = now_sec();
+        if (!park_copy(park_bufs[static_cast<size_t>(slot)], held, held, /*to_host=*/true)) {
+            park_drop_slot(slot);
+            if (restore >= 0) park_put_back(restore, c.restore_tokens);
+            park_log("skipped", held, (now_sec() - t0) * 1000.0, " (the copy failed)");
+            return;
+        }
+        const bool restored = restore >= 0 && park_put_back(restore, c.restore_tokens);
+        if (restored && c.replace_slot == restore) {
+            // The prompt continues the whole restored conversation: it is the live one now, so the old parked
+            // copy is a stale duplicate and its buffer makes room for the next conversation.
+            ++park_evictions;
+            park_drop_slot(restore);
+        }
+        park_install_meta(slot, std::move(live));
+        park_log("parked", held, (now_sec() - t0) * 1000.0, nullptr);
+    }
+
+    // Parks the live conversation before something writes the solo K/V without asking (a request with pictures, a
+    // BGEN on one slot): nothing to choose, only whether it has a copy already and a slot for one.
+    void solo_park_live_now() {
+        if (kv_corrupted || cached_prompt.empty() || static_cast<int>(cached_prompt.size()) < kParkMinTokens ||
+            park_slots.holds(cached_prompt)) {
+            return;
+        }
+        park_live_to(-1, -1);
+    }
+
     // ---- Penalties & Verification Helpers ----
 
     void ensure_pen_buf(int td, size_t need) {
@@ -7423,6 +7902,7 @@ struct GlimmerEngine::Impl {
 
         // Solo C1 fallback when paged_batch_active == false (parallel_slots == 1).
         if (!paged_batch_active) {
+            if (park_supported()) solo_park_live_now();
             invalidate_cache();
             target_swa_oldest = 0;
             draft_kv_oldest = 0;
@@ -8068,6 +8548,9 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
         throw std::runtime_error("Cannot run solo prefill_tokens while batch slots are active");
     }
+    // A write from the first token overwrites the live conversation (a request with pictures is read this way):
+    // with parked conversations it gets its copy first.
+    if (pos0 == 0 && impl_->park_supported()) impl_->solo_park_live_now();
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
@@ -8123,6 +8606,8 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
         throw std::runtime_error("Cannot run solo ingest_embeddings while batch slots are active");
     }
+    // A picture's tokens written from the first position: as above, the live conversation gets its copy first.
+    if (pos0 == 0 && impl_->park_supported()) impl_->solo_park_live_now();
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
@@ -8334,6 +8819,12 @@ std::vector<int32_t> GlimmerEngine::generate(
     const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
     impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
 
+    // With parked conversations: the one this prompt continues goes back into the solo K/V, and the live one is
+    // parked first when the prompt overwrites more of it than its reply.
+    if (impl_->park_supported() && pos0_override < 0 && reuse_prefix) {
+        impl_->solo_park_select(prompt_ids);
+    }
+
     int cached = 0;
     if (!impl_->kv_corrupted && !impl_->paged_batch_active && pos0_override < 0 &&
         reuse_prefix && !impl_->cached_prompt.empty()) {
@@ -8341,17 +8832,11 @@ std::vector<int32_t> GlimmerEngine::generate(
         while (cached < lim && impl_->cached_prompt[static_cast<size_t>(cached)] == prompt_ids[static_cast<size_t>(cached)]) {
             ++cached;
         }
-        if (cached > 0 && impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0) {
-            const int64_t earliest_target = std::max<int64_t>(
-                0, static_cast<int64_t>(cached) + 1 - impl_->target_sw_win);
-            if (earliest_target < impl_->target_swa_oldest) cached = 0;
-        }
-        if (cached > 0 && use_dflash) {
-            const int64_t earliest_df = (impl_->draft_sw_win > 0)
-                ? std::max<int64_t>(0, static_cast<int64_t>(n_prompt) + impl_->model.df_cfg.block_size - impl_->draft_sw_win)
-                : 0;
-            const int64_t df_floor = std::max(impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
-            if (earliest_df < df_floor) cached = 0;
+        // The sliding-window ring and the draft model's ring keep only the newest tokens: both must still reach
+        // the first token that is read again.
+        if (cached > 0 && !impl_->solo_reuse_kept(cached, n_prompt, impl_->target_swa_oldest,
+                                                  impl_->draft_kv_oldest, impl_->draft_kv_valid_from)) {
+            cached = 0;
         }
     }
     if (cached == 0 && start_pos == 0) {
@@ -8490,6 +8975,7 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (on_delta && !on_delta({tok})) {
         if (pos0_override < 0 && !impl_->paged_batch_active) {
             impl_->cached_prompt = prompt_ids;
+            impl_->solo_last_prompt_len = n_prompt;
         } else {
             impl_->release_solo_paged_slot0();
             impl_->cached_prompt.clear();
@@ -8984,6 +9470,7 @@ std::vector<int32_t> GlimmerEngine::generate(
         impl_->cached_prompt = prompt_ids;
         impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
         impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+        impl_->solo_last_prompt_len = n_prompt;
     } else {
         impl_->release_solo_paged_slot0();
         impl_->cached_prompt.clear();

@@ -1343,7 +1343,7 @@ void print_usage() {
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
               << "                 [--draft-k 4|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
-              << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
+              << "                 [--kv-spill-dir DIR] [--park-conversations N] [--fast-exp2] [--no-tc16]\n"
               << "                 [--profile-ops] [--profile]\n"
               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
               << "                 [--jobs JOBS.jsonl --jobs-out DIR]\n"
@@ -1410,6 +1410,12 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--kv-spill-dir" && i + 1 < argc) {
                 opts.kv_spill_dir = argv[++i];
+            } else if (a == "--park-conversations" && i + 1 < argc) {
+                opts.parked_conversations = std::stoi(argv[++i]);
+                if (opts.parked_conversations < 1 || opts.parked_conversations > 16) {
+                    std::cerr << "--park-conversations must be in 1..16\n";
+                    return 2;
+                }
             } else if (a == "--gpus" && i + 1 < argc) {
                 opts.gpus = std::stoi(argv[++i]);
             } else if ((a == "--capacity" || a == "--ctx" || a == "--max-context") && i + 1 < argc) {

@@ -87,6 +87,7 @@ struct GlimmerEngineOptions {
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
+    int parked_conversations = 0;           // Solo path, one GPU: keep up to N other conversations in host RAM (0 = off)
 };
 
 struct BatchSlotStep {

@@ -85,9 +85,9 @@ GSQRCO_MODEL_FILES = {
 }
 #: Single URL/SHA drop-in table for GSQ-RCO GGUF builds: filename -> (verified_bytes, sha256_or_empty_until_published)
 GSQRCO_FILES = {
-    "NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf": (34_051_706_368, ""),
-    "NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf": (37_009_231_360, ""),
-    "NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf": (39_965_122_048, ""),
+    "NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf": (34_051_706_464, ""),
+    "NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf": (37_009_231_456, ""),
+    "NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf": (39_965_122_144, ""),
 }
 #: Verified GGUF header memory breakdown (GiB): compact trunk in VRAM, embd in host RAM, routed MoE experts
 GSQRCO_LAYOUT = {

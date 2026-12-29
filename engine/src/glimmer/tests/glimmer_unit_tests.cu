@@ -24,6 +24,7 @@
 #include "../glimmer_suffix.hpp"
 #include "../glimmer_cpu_ffn.hpp"
 #include "../glimmer_kv_pool.hpp"
+#include "../glimmer_park_slots.hpp"
 #include "../glimmer_protocol.hpp"
 #include "../glimmer_vision_cuda.hpp"
 #define private public
@@ -4766,6 +4767,190 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
 
 } // namespace
 
+static void test_parked_conversations(const TempDir& tmp) {
+    // Part A: the bookkeeping (host only). `a` and `b` are two conversations with the same first 40 tokens.
+    std::vector<int32_t> a(300), b(200);
+    for (size_t i = 0; i < a.size(); ++i) a[i] = static_cast<int32_t>((i * 5 + 1) % 60);
+    for (size_t i = 0; i < b.size(); ++i) b[i] = (i < 40) ? a[i] : static_cast<int32_t>((i * 7 + 3) % 60);
+    const auto longer = [](std::vector<int32_t> s, int extra) {
+        for (int i = 0; i < extra; ++i) s.push_back(static_cast<int32_t>((s.size() * 13 + i) % 60));
+        return s;
+    };
+    {
+        ParkSlots slots(2);
+        CHECK_EQ(slots.capacity(), 2, "two slots");
+        CHECK_EQ(slots.count(), 0, "nothing is parked at start");
+        CHECK_TRUE(!slots.valid(0) && !slots.valid(1), "no slot holds a conversation at start");
+        slots.install(0, std::vector<int32_t>(a), 280, 0, 0, 0, 1);
+        CHECK_EQ(slots.count(), 1, "one conversation parked");
+        CHECK_TRUE(slots.valid(0) && !slots.valid(1), "slot 0 holds it, slot 1 is empty");
+        CHECK_TRUE(slots.holds(a), "a parked slot holds its own stream");
+        CHECK_TRUE(slots.holds(std::vector<int32_t>(a.begin(), a.begin() + 200)), "and a shorter stream of the same conversation");
+        CHECK_TRUE(!slots.holds(b), "not another conversation's stream");
+
+        // A prompt that continues the parked conversation puts all of it back; the live one (none here) stays.
+        ParkSlots::Choice c = slots.choose(longer(a, 20), nullptr, 0);
+        CHECK_EQ(c.restore_slot, 0, "the parked conversation goes back");
+        CHECK_EQ(c.restore_tokens, static_cast<int>(a.size()), "all of it");
+        CHECK_TRUE(!c.keep_live, "no live conversation to keep");
+
+        // The live conversation is `b` and the prompt continues `a`: `b` is parked first, into the slot the
+        // prompt holds all of.
+        c = slots.choose(longer(a, 20), &b, 180);
+        CHECK_TRUE(c.keep_live, "the live conversation is overwritten before its prompt's end");
+        CHECK_EQ(c.restore_slot, 0, "the parked conversation goes back");
+        CHECK_EQ(c.replace_slot, 0, "the live conversation's copy takes its slot");
+
+        // A prompt that continues the live conversation: nothing is kept and nothing goes back, although the
+        // parked one shares the header.
+        c = slots.choose(longer(b, 20), &b, 180);
+        CHECK_TRUE(!c.keep_live && c.restore_slot < 0, "the live K/V already serves this prompt");
+
+        // The same history without the reply (the client leaves out its thinking): the reply is not worth a copy,
+        // nor is what follows the live prompt's end in any other way.
+        c = slots.choose(std::vector<int32_t>(b.begin(), b.begin() + 180), &b, 180);
+        CHECK_TRUE(!c.keep_live, "a prompt that repeats the live prompt whole keeps nothing");
+        c = slots.choose(std::vector<int32_t>(b.begin(), b.begin() + 196), &b, 180);
+        CHECK_TRUE(!c.keep_live, "a truncated reply keeps nothing");
+
+        // Another conversation's turn: the live one is kept, and the parked one shares too little to go back.
+        const std::vector<int32_t> a_long = longer(a, 20);
+        c = slots.choose(longer(b, 20), &a_long, 300);
+        CHECK_TRUE(c.keep_live, "the live conversation is kept for another conversation");
+        CHECK_TRUE(c.restore_slot < 0, "40 shared tokens are not worth a copy");
+        // ... unless a parked slot already holds it.
+        c = slots.choose(longer(b, 20), &a, 280);
+        CHECK_TRUE(!c.keep_live, "a parked copy of the live conversation is enough");
+
+        // Where a copy goes.
+        slots.install(1, std::vector<int32_t>(b), 180, 0, 0, 0, 5);
+        CHECK_EQ(slots.place(1, -1), 1, "the preferred slot is taken as it is");
+        CHECK_EQ(slots.place(-1, -1), 0, "full: the one used longest ago");
+        CHECK_EQ(slots.place(-1, 0), 1, "never the protected slot");
+        slots.touch(0, 9);
+        CHECK_EQ(slots.place(-1, -1), 1, "the one used longest ago, once the other was used later");
+        slots.drop(0);
+        CHECK_EQ(slots.count(), 1, "a dropped slot holds nothing");
+        CHECK_TRUE(!slots.valid(0), "and is empty for the next copy");
+        CHECK_EQ(slots.place(-1, -1), 0, "an empty slot before one that holds a conversation");
+        CHECK_EQ(slots.at(1).last_prompt_len, 180, "a parked conversation remembers its prompt's length");
+    }
+    {
+        ParkSlots one(1);
+        one.install(0, std::vector<int32_t>(a), 280, 0, 0, 0, 1);
+        CHECK_EQ(one.place(-1, 0), -1, "nothing is parked when the only slot is protected");
+        one.install(0, std::vector<int32_t>(a.begin(), a.begin() + 10), 10, 0, 0, 0, 2);
+        const ParkSlots::Choice c = one.choose(longer(a, 20), nullptr, 0);
+        CHECK_TRUE(c.restore_slot < 0, "ten tokens are not worth a copy");
+        CHECK_EQ(ParkSlots::common_prefix(a, a), static_cast<int>(a.size()) - 1, "a prompt's last token is never a shared prefix");
+        CHECK_EQ(ParkSlots::common_prefix(a, b), 40, "two conversations share their header");
+        CHECK_EQ(ParkSlots::common_prefix(std::vector<int32_t>{}, a), 0, "an empty prompt shares nothing");
+    }
+    {
+        // The slot that took the previous turn of a conversation is recognized as its own.
+        ParkSlots own(2);
+        own.install(0, std::vector<int32_t>(a), 280, 0, 0, 0, 1);
+        own.install(1, std::vector<int32_t>(b), 180, 0, 0, 0, 2);
+        CHECK_EQ(own.own_slot(longer(a, 20)), 0, "a's previous turn took slot 0");
+        CHECK_EQ(own.own_slot(longer(b, 20)), 1, "b's previous turn took slot 1");
+        CHECK_EQ(own.own_slot(std::vector<int32_t>{1, 2, 3}), -1, "a new conversation has no own slot");
+    }
+
+    // Part B: with the engine. A turn that comes after another conversation ran gives the tokens of a turn with
+    // nothing between, and reads only what is new: with the draft model, whose ring is parked with the rest.
+    const auto tgt_path = tmp.path / "target_park.gguf";
+    const auto dft_path = tmp.path / "draft_park.gguf";
+    SynthTargetSpec ts;
+    ts.n_layers = 5;
+    ts.n_embd = 6656;
+    ts.n_ff = 256;
+    ts.n_head = 2;
+    ts.n_kv = 2;
+    ts.head_dim = 128;
+    ts.vocab = 64;
+    ts.sw_win = 16;
+    ts.mat_type = 12; // Q4_K
+    write_synthetic_target_gguf(tgt_path, ts);
+    SynthDraftSpec ds;
+    ds.n_embd = 6656;
+    ds.n_ff = 256;
+    ds.n_head = 2;
+    ds.n_kv = 2;
+    ds.head_dim = 128;
+    ds.vocab = 64;
+    ds.sw_win = 16;
+    ds.selector_rank = 65;
+    write_synthetic_draft_gguf(dft_path, ds);
+
+    const auto make = [&](int parked) {
+        GlimmerEngineOptions o{};
+        o.target_gguf = tgt_path.string();
+        o.draft_gguf = dft_path.string();
+        o.max_context = 2560;
+        o.kv_mode = KvMode::Fp16;
+        o.prefill_chunk = 256;
+        o.parked_conversations = parked;
+        return std::make_unique<GlimmerEngine>(o);
+    };
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+    constexpr int kGen = 16;
+    const auto turn = [](std::vector<int32_t> history, const std::vector<int32_t>& reply) {
+        history.insert(history.end(), reply.begin(), reply.end());
+        for (int i = 0; i < 24; ++i) history.push_back(static_cast<int32_t>((history.size() * 13 + i) % 60));
+        return history;
+    };
+
+    // What each turn says when nothing comes between a conversation's turns.
+    auto ref = make(0);
+    CHECK_EQ(ref->impl_->park_slots.capacity(), 0, "no conversation is parked unless asked for");
+    RunStats st{};
+    const auto g1 = ref->generate(a, kGen, greedy, true, st);
+    const auto a2 = turn(a, g1);
+    const auto g2 = ref->generate(a2, kGen, greedy, true, st);
+    const auto a3 = turn(a2, g2);
+    const auto g3 = ref->generate(a3, kGen, greedy, true, st);
+    const auto h1 = ref->generate(b, kGen, greedy, true, st);
+    const auto b2 = turn(b, h1);
+    const auto h2 = ref->generate(b2, kGen, greedy, true, st);
+
+    // The same turns with the other conversation between them.
+    auto eng = make(1);
+    CHECK_EQ(eng->impl_->park_slots.capacity(), 1, "one conversation is parked");
+    CHECK_TRUE(eng->generate(a, kGen, greedy, true, st) == g1, "turn 1 is the same");
+    CHECK_EQ(st.cached_tokens, 0, "the first turn reads everything");
+    CHECK_TRUE(eng->generate(b, kGen, greedy, true, st) == h1, "the other conversation's turn 1 is the same");
+    CHECK_EQ(eng->impl_->park_slots.count(), 1, "the first conversation is parked while the other one runs");
+    CHECK_TRUE(eng->generate(a2, kGen, greedy, true, st) == g2,
+               "turn 2 after the other conversation is the turn with nothing between");
+    CHECK_EQ(st.cached_tokens, static_cast<int>(a.size()) + kGen - 1, "turn 2 reads only what is new");
+    CHECK_TRUE(eng->generate(b2, kGen, greedy, true, st) == h2, "the other conversation's turn 2 likewise");
+    CHECK_EQ(st.cached_tokens, static_cast<int>(b.size()) + kGen - 1, "and reads only what is new");
+    CHECK_TRUE(eng->generate(a3, kGen, greedy, true, st) == g3, "turn 3 likewise");
+    CHECK_EQ(st.cached_tokens, static_cast<int>(a2.size()) + kGen - 1, "and reads only what is new");
+    // The first request sent again: answered as before.
+    CHECK_TRUE(eng->generate(a, kGen, greedy, true, st) == g1, "a request sent again is answered as before");
+
+    // A write from the first token that does not go through generate() (a request with pictures starts with one):
+    // the live conversation gets its copy first, and its next turn continues from that copy.
+    auto pic = make(1);
+    (void)pic->generate(a, kGen, greedy, true, st);
+    CHECK_EQ(pic->impl_->park_slots.count(), 0, "nothing is parked while one conversation runs");
+    pic->prefill_tokens(b.data(), 4, 0);
+    CHECK_EQ(pic->impl_->park_slots.count(), 1, "the live conversation is parked before its K/V is overwritten");
+    CHECK_TRUE(pic->generate(a2, kGen, greedy, true, st) == g2, "its next turn continues from that copy");
+    CHECK_EQ(st.cached_tokens, static_cast<int>(a.size()) + kGen - 1, "reading only what is new");
+
+    // A budget smaller than one conversation's buffer refuses to park and recomputes instead of allocating.
+    auto budgeted = make(2);
+    budgeted->impl_->park_budget_bytes = 128ull << 20;
+    CHECK_TRUE(budgeted->generate(a, kGen, greedy, true, st) == g1, "a tiny budget still answers turn 1");
+    CHECK_TRUE(budgeted->generate(b, kGen, greedy, true, st) == h1, "and turn 2");
+    CHECK_EQ(budgeted->impl_->park_slots.count(), 0, "nothing is parked over the budget");
+    CHECK_EQ(budgeted->impl_->park_reserved_bytes(), static_cast<size_t>(0), "no buffer is reserved over the budget");
+    std::printf("[PASS] test_parked_conversations\n");
+}
+
 int main(int argc, char** argv) {
     std::string filter;
     for (int i = 1; i < argc; ++i) {
@@ -4818,6 +5003,7 @@ int main(int argc, char** argv) {
         run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
         run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });
         run_if("test_sm86_tiled_kernels", [&]() { test_sm86_tiled_kernels(prop); });
+        run_if("test_parked_conversations", [&]() { test_parked_conversations(tmp); });
 
         if (!filter.empty() && ran == 0) {
             std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());
