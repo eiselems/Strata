@@ -93,3 +93,24 @@ quality (a stronger assistant model raises the in-top16 rate at deep rows) - a m
 an engine change. The diagnostic stays available under GLIMMER_TREE_DIAG=1 for any future drafter
 swap: re-run it and the same histogram immediately shows whether the new drafter benefits from
 selection changes.
+
+## GREEDY-PATH DISCOVERY (2026-12-29, the big one)
+
+The cond-loop speculative path (verify_tokens_greedy, 93.5% draft acceptance observed) only
+runs at temperature 0. Sampled requests (server default temp 1.0) take a different verify mode
+where acceptance collapses to ~9% BY DESIGN - sampled tokens reject draft guesses randomly.
+
+Matched greedy benchmark, 30k ctx, 800 tokens, both engines, same prompts/seeds:
+- Strata tuned (Q4 drafter): decode **433.4 / 448.7 t/s**, draft 783/837 (93.5% acceptance)
+- Ember EXL3:                decode **73.4 / 72.6 t/s**
+
+Strata greedy decode is ~6x Ember. All API benches that omit temperature measure the SAMPLED
+path - greedy vs sampled must never be mixed in one comparison. The Q8_0 drafter experiment
+(shows better top-16 hit rates and +5-11% on sampled/greedy short-ctx) is unnecessary for the
+greedy path: at 93.5% acceptance the drafter is not the bottleneck, and its extra 1.3 GB costs
+slightly more bandwidth per round. Keep Q8_0 at ~/nvme/strata-data/models/glimmer/ for sampled-
+workload experiments only.
+
+Practical meaning: real clients that send low/zero temperature (coding agents, deterministic
+tooling) already get 400+ tok/s decode from Strata. High-temperature creative sampling runs at
+~60-75 tok/s on both engines - par with Ember.
