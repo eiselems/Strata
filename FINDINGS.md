@@ -57,3 +57,39 @@ acceptance fraction swings explain the entire 55-100 t/s run-to-run spread at fi
 Bench harness: calibrated cache-defeating runs, server-reported timings, ~500-token gens.
 Reference JSONs live next to this file. Baseline (pre-tuning day): prefill 1,486/1,414/1,447/1,381
 t/s at 5k/15k/30k/50k; decode 58-77 t/s (acceptance noise band, unchanged by everything above).
+
+## Tree-shaped drafting: measured verdict (2026-12-29, 3,840 rounds)
+
+Built `GLIMMER_TREE_DIAG=1`: a device-side rank histogram inside the cond-loop graph. For
+every verify row of every speculative round it records the rank of the target's greedy argmax
+within the drafter's 16-candidate list for that position (`df_cands[15][16]`). Aggregated over
+3,840 rounds of greedy generation:
+
+| row | selector-hit (r0) | rank-1 rescue | not-in-top16 |
+|-----|------|------|------|
+| 1   | 155  | 35   | 22   |
+| 2   | 124  | 34   | 44   |
+| 5   | 57   | 13   | 113  |
+| 8   | 33   | 10   | 132  |
+| 12  | 21   | 14   | 140  |
+| 15  | 18   | 10   | 156  |
+
+- E[commit/round] of the current linear chain: **2.02 tokens** (matches all API-level benches).
+- Rank-1 rescue opportunities: **6% of rounds**. A 2-branch tree caps at ~+5-8% decode BEFORE
+  the verify-efficiency loss of 2xT=8 vs 1xT=16 (one launch -> two, worse per-launch efficiency),
+  which likely cancels it entirely.
+- The drafter's top-16 misses the target argmax completely at 62-88% of deep rows (5+): the
+  ceiling for ANY candidate-selection scheme is drafter quality, not selection strategy.
+
+**Why the intuition from EAGLE/Medusa doesn't transfer:** those drafters are autoregressive - a
+branch requires extra serial draft forwards, so branching genuinely buys decoded tokens. DFlash-2
+is a Medusa-style BLOCK drafter: all 16 positions are predicted in parallel from mask embeddings
+in ONE forward, and the selector chain picks from precomputed per-position top-k lists at zero
+marginal cost. The block already IS the degenerate tree (all nodes share one root). The residual
+rank-1 mass (~6%) is what's left after harvesting that.
+
+**Conclusion: do not build tree drafting into this engine.** Decode gains must come from drafter
+quality (a stronger assistant model raises the in-top16 rate at deep rows) - a model change, not
+an engine change. The diagnostic stays available under GLIMMER_TREE_DIAG=1 for any future drafter
+swap: re-run it and the same histogram immediately shows whether the new drafter benefits from
+selection changes.
