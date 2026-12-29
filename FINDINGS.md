@@ -114,3 +114,20 @@ workload experiments only.
 Practical meaning: real clients that send low/zero temperature (coding agents, deterministic
 tooling) already get 400+ tok/s decode from Strata. High-temperature creative sampling runs at
 ~60-75 tok/s on both engines - par with Ember.
+
+## Greedy-by-default PATCH APPLIED to production serve.server (2026-12-29 evening)
+
+`control/0.1.93/serve/server.py` `_run()`: when a request does not name a temperature, the
+config-default temperature (1.0 from the pack) is no longer injected - the request forwards
+without it and the engine runs its greedy dflash-2 cond-loop path (93.5% acceptance).
+Env gate: STRATA_GREEDY_DEFAULT=0 disables. Backup: server.py.0.1.93.orig (also in this tree).
+NOTE 1: the merge-point check must read the REQUEST's temperature BEFORE the defaults merge
+(v1 bug: checking after the merge always saw the injected 1.0 and never fired).
+NOTE 2: injecting temperature 0.0 into the merged dict (v3, final form) reproduces the
+explicit-greedy forwarded state exactly; stripping all sampling keys does NOT (the engine
+then runs dflash sampled at ~14% acceptance - the GEN-keys presence seems to steer the
+verify mode). Verified: omitted temperature -> 476.0/477.2 t/s decode @30k (93.5% acc),
+prefill 2,035-2,042 t/s. Prompt-dependent: a code-reasoning prompt showed 14% acceptance
+(drafter struggles) - acceptance varies by task, not by the patch.
+CAVEAT: a control component update (0.1.94+) overwrites this file - re-apply the patch
+(10 lines, in this tree's history and FINDINGS.md).
