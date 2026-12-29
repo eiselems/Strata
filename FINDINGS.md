@@ -173,3 +173,24 @@ NEXT SESSION: map the park/restore decision in the engine source (park tree, gre
 decline for ~100k+ conversations and what state yesterday's successful 230k restore had that
 tonight's runs lack. That is the decode lever for long agentic conversations: restore working
 = 190+ t/s + 63% acceptance; restore broken = 70-100 t/s + 15-23%.
+
+## Cache restore root cause: the four gates (source-level, glimmer_engine.cu ~6200-6560)
+
+Restore happens only if ALL pass:
+1. EXACT TOKEN-PREFIX CONTINUATION: choose() continues a conversation (live solo KV or parked
+   slot) only if the new prompt's tokens extend it with zero divergence. Any divergence ->
+   keep_live=false, no parked match -> SILENT early return -> full re-read (no log line).
+2. SWA ring reach: max(0, cached+1-target_sw_win) >= swa_oldest, else "rings no longer reach".
+3. DRAFT ring reach: n_prompt+block_size-draft_sw_win >= max(draft_oldest, draft_valid_from).
+4. !kv_corrupted (a failed put-back invalidates the solo KV entirely).
+
+Log signature map: "skipped ... rings no longer reach" = gate 2/3; "parked/skipped (budget/
+slot/copy)" = park attempts; SILENCE = gate 1 failed (tonight's 236k turns).
+
+Likely real-world breaker for agentic conversations: tool-call turns. The generated token
+stream (raw tool-call emission) differs from how the chat template re-renders tool_calls when
+the client replays them next request -> every tool round trip can break exact continuation ->
+whole 236k prefix worthless -> full re-prefill + acceptance collapse (63% -> 15-23%, 191 ->
+68-93 t/s). My synthetic two-turn test failed for the same class of reason (replayed content
+only, dropped 200 reasoning tokens). Fork/PR opportunity: prefix-truncated cache reuse - reuse
+the KV up to the divergence point instead of demanding exact full-prefix continuation.
