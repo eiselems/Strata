@@ -143,3 +143,33 @@ noise), acceptance 93.4% vs 93.5% (identical), prefill 2,006-2,009 t/s (slightly
 q8_0 SWA is effectively transparent on these metrics; park bytes for a 450k conversation drop
 from ~5.3 GiB to ~3.3 GiB, inside the park budget. Short-ctx technical prompts still show
 14-18% acceptance - prompt difficulty, unchanged by the quant.
+
+## Cross-turn cache restore: the real story (2026-12-30, ~01:00)
+
+Controlled two-turn experiment on a synthetic ~101k-token conversation, identical on both KV
+precisions (matched A/B):
+
+- kv_swa=q8_0: turn 2 reused 0 -> full 64s re-prefill
+- kv_swa=fp16: turn 2 reused 0 -> full 64s re-prefill (same 101k corpus, 14s apart)
+
+CONCLUSION: large-conversation cache restore fails INDEPENDENT of KV precision. It is not a
+q8_0 regression. kv_swa=q8_0 remains performance-neutral (decode within noise, acceptance
+identical, prefill slightly better) - keeping or reverting it is quality-preference only;
+launcher currently REVERTED to fp16 SWA pending a decision.
+
+Data points bracketing the mechanism:
+- Small restores work (restored 141, 558, 30805-token conversations in the ledger).
+- One LARGE restore worked yesterday: 229,845 tokens reused (fp16 era, request A of the
+  230k conversation) - then follow-ups B/C/D stopped restoring (reused 0).
+- The engine ledger distinguishes: "restored N tokens", "skipped N tokens (its rings no longer
+  reach this prompt)" (a recurring ~12k task hits this every run - ring depth ~10,240), and
+  silence (no attempt) for tonight's 101k/236k conversation turns.
+- The dflash drafter conditions on target taps each round, so a failed restore ALSO degrades
+  draft acceptance: 63% (with restore) vs 15-23% (without), and decode 190.9 vs 68-93 t/s on
+  the same 230k conversation.
+
+NEXT SESSION: map the park/restore decision in the engine source (park tree, grep
+"conversation cache" / "rings no longer reach" in glimmer_engine.cu) to find why restores
+decline for ~100k+ conversations and what state yesterday's successful 230k restore had that
+tonight's runs lack. That is the decode lever for long agentic conversations: restore working
+= 190+ t/s + 63% acceptance; restore broken = 70-100 t/s + 15-23%.
