@@ -2204,6 +2204,24 @@ struct GlimmerEngine::Impl {
         target_sw_win = (cfg.sliding_window > 0) ? std::min(max_ctx, cfg.sliding_window) : 0;
         compute_compact_ring_caps(max_ctx, target_sw_win, max_write_t,
                                   target_swa_alloc_cap, target_swa_ring_cap);
+        {
+            // GLIMMER_SWA_RING_EXTRA=<rows>: DORMANT BY DEFAULT. An A/B gate showed enabling it changes
+            // generation output, i.e. some attention path reads beyond the window into the extra rows.
+            // Do not set until the SWA kernels are audited to bound their key span by target_sw_win.
+            if (const char* extra_env = std::getenv("GLIMMER_SWA_RING_EXTRA"); extra_env && target_sw_win > 0) {
+                const long extra = std::strtol(extra_env, nullptr, 10);
+                if (extra > 0) {
+                    const int64_t want = static_cast<int64_t>(target_swa_alloc_cap) + extra;
+                    const int new_cap = static_cast<int>(std::min<int64_t>(want, max_ctx));
+                    std::fprintf(stderr,
+                                 "[glimmer] SWA ring extended by %d rows (ring cap %d -> %d, window %d unchanged); "
+                                 "WARNING: output-changing, kernel audit pending\n",
+                                 new_cap - target_swa_alloc_cap, target_swa_alloc_cap, new_cap, target_sw_win);
+                    target_swa_alloc_cap = new_cap;
+                    target_swa_ring_cap = new_cap;
+                }
+            }
+        }
         if (model.df_cfg.enabled) {
             draft_sw_win = (model.df_cfg.sliding_window > 0)
                                ? std::min(max_ctx, model.df_cfg.sliding_window)
@@ -8828,15 +8846,41 @@ std::vector<int32_t> GlimmerEngine::generate(
     int cached = 0;
     if (!impl_->kv_corrupted && !impl_->paged_batch_active && pos0_override < 0 &&
         reuse_prefix && !impl_->cached_prompt.empty()) {
-        const int lim = std::min(n_prompt - 1, static_cast<int>(impl_->cached_prompt.size()));
+        const int live_held = static_cast<int>(impl_->cached_prompt.size());
+        const int lim = std::min(n_prompt - 1, live_held);
         while (cached < lim && impl_->cached_prompt[static_cast<size_t>(cached)] == prompt_ids[static_cast<size_t>(cached)]) {
             ++cached;
         }
         // The sliding-window ring and the draft model's ring keep only the newest tokens: both must still reach
-        // the first token that is read again.
+        // the first token that is read again. Say where the prompt stopped matching, and when only the draft
+        // side falls short, keep the match anyway: drafts are re-verified against the target, so a stale draft
+        // ring costs rounds, never correctness - the draft taps are simply re-read over the tail.
         if (cached > 0 && !impl_->solo_reuse_kept(cached, n_prompt, impl_->target_swa_oldest,
                                                   impl_->draft_kv_oldest, impl_->draft_kv_valid_from)) {
-            cached = 0;
+            const bool swa_ok = !(impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0 &&
+                std::max<int64_t>(0, static_cast<int64_t>(cached) + 1 - impl_->target_sw_win) <
+                impl_->target_swa_oldest);
+            if (swa_ok) {
+                std::fprintf(stderr,
+                    "[glimmer] conversation cache: prompt diverges at token %d of %d (live conversation holds %d); "
+                    "draft ring cannot serve the tail - reusing the prefix anyway, draft taps re-read from %d\n",
+                    cached, n_prompt, live_held, cached);
+                impl_->draft_kv_valid_from = std::min<int64_t>(impl_->draft_kv_valid_from, cached);
+                impl_->draft_kv_oldest = std::min<int64_t>(impl_->draft_kv_oldest, cached);
+            } else {
+                std::fprintf(stderr,
+                    "[glimmer] conversation cache: prompt diverges at token %d of %d (live conversation holds %d); "
+                    "SWA ring reaches only to token %d - reading the whole prompt again\n", cached, n_prompt,
+                    live_held,
+                    (impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0)
+                        ? static_cast<int>(impl_->target_swa_oldest + impl_->target_sw_win - 1)
+                        : live_held);
+                cached = 0;
+            }
+        } else if (cached > 0) {
+            std::fprintf(stderr,
+                "[glimmer] conversation cache: continuing the live conversation - reusing %d of %d prompt tokens\n",
+                cached, n_prompt);
         }
     }
     if (cached == 0 && start_pos == 0) {

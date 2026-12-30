@@ -90,9 +90,14 @@ struct CondLoopBindings {
     int32_t* d_tap_pos = nullptr;         // [1] optional separate tap position scalar (defaults to d_pos if null)
     int32_t* d_df_kv_len = nullptr;       // [1] draft KV length (set to df_pos + 16)
     int32_t* d_anchor_id = nullptr;       // [1] draft anchor token ID (for GPU embed gather + selector chain)
-    const int32_t* d_df_ids = nullptr;    // [16] draft proposed token IDs produced by graph_draft_raw
+    const int32_t* d_df_ids = nullptr;    // [16] draft proposed token IDs
     int32_t* d_tok_ids = nullptr;         // [16] target verify input token IDs consumed by graph_verify_raw
     const int32_t* d_argmax_ids = nullptr;// [16] target greedy argmax output IDs produced by graph_verify_raw
+    // Optional tree-diagnostics (GLIMMER_TREE_DIAG=1): per-position rank of the target's
+    // argmax within the drafter's candidate list, accumulated via atomicAdd into a mapped
+    // pinned histogram [15][18]: [i*18 + r] r=0..15 rank, [i*18+16] not-found, [i*18+17] rounds.
+    const void* d_df_cands = nullptr;     // [15,16] kernels::DraftCand per-position candidate lists
+    int32_t* d_rank_hist = nullptr;       // [15*18] mapped pinned histogram (may be null)
 
     // Draft KV ring geometry (validated against draft_ring_cap_valid when graph_tap_ingest_raw != nullptr).
     int draft_kv_ring_cap = 0;
@@ -121,6 +126,8 @@ struct CondLoopCaptureBindings {
     const int32_t* d_df_ids = nullptr;    // [16] draft proposed token IDs
     int32_t* d_tok_ids = nullptr;         // [16] target verify input token IDs
     const int32_t* d_argmax_ids = nullptr;// [16] target greedy argmax output IDs
+    const void* d_df_cands = nullptr;     // [15,16] kernels::DraftCand (optional tree diagnostics)
+    int32_t* d_rank_hist = nullptr;       // [15*18] mapped pinned histogram (optional)
     int draft_kv_ring_cap = 0;
     int draft_sw_win = 0;
     int max_ctx = 0;
@@ -277,6 +284,34 @@ __global__ void __launch_bounds__(32) k_cond_verify_and_publish(
             (next_pos + kBlockSize <= pos_limit);
         cudaGraphSetConditional(repeat_handle, keep_going ? 1u : 0u);
     }
+}
+
+// Node 4b (optional, GLIMMER_TREE_DIAG): accumulate a rank histogram — for each of the 15
+// verify rows, the rank of the target's greedy argmax within the drafter's 16-candidate list
+// for that position. This measures the ceiling of candidate-branching (tree) drafting: rounds
+// where the argmax sits at rank >= 1 are rounds a multi-candidate selector could have rescued.
+// hist layout [15][18]: [i*18 + r] (r=0..15) rank hits, [i*18+16] not-in-top16, [i*18+17] rounds.
+__global__ void __launch_bounds__(32) k_cond_rank_diag(
+    const int32_t* __restrict__ d_argmax_ids,
+    const void* __restrict__ d_df_cands_v,
+    int32_t* __restrict__ hist) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    struct Cand { float score; int32_t id; };  // must match kernels::DraftCand layout
+    const Cand* cands = static_cast<const Cand*>(d_df_cands_v);
+    const int lane = static_cast<int>(threadIdx.x);
+    if (lane < 15) {
+        const int32_t arg = d_argmax_ids[lane];
+        const Cand* row = cands + static_cast<size_t>(lane) * 16;
+        int found = 16;
+        for (int r = 0; r < 16; ++r) {
+            if (row[r].id == arg) { found = r; break; }
+        }
+        atomicAdd(&hist[lane * 18 + found], 1);
+        atomicAdd(&hist[lane * 18 + 17], 1);
+    }
+#else
+    (void)d_argmax_ids; (void)d_df_cands_v; (void)hist;
+#endif
 }
 
 } // namespace detail
@@ -468,6 +503,24 @@ public:
         const int32_t* p_argmax = b.d_argmax_ids;
         int32_t* p_tap_pos = b.d_tap_pos ? b.d_tap_pos : b.d_pos;
         CondLoopControl* p_ctrl = d_ctrl_;
+
+        // Node 3b (optional): tree-diagnostics rank histogram after verify.
+        cudaGraphNode_t n3b = nullptr;
+        if (b.d_df_cands != nullptr && b.d_rank_hist != nullptr) {
+            const void* p_cands = b.d_df_cands;
+            int32_t* p_hist = b.d_rank_hist;
+            void* args3b[3] = {&p_argmax, &p_cands, &p_hist};
+            cudaKernelNodeParams kp3b{};
+            kp3b.func = reinterpret_cast<void*>(detail::k_cond_rank_diag);
+            kp3b.gridDim = dim3(1u, 1u, 1u);
+            kp3b.blockDim = dim3(32u, 1u, 1u);
+            kp3b.kernelParams = args3b;
+            cudaGraphNode_t diag_dep = n3;
+            ce = cudaGraphAddKernelNode(&n3b, body, &diag_dep, 1u, &kp3b);
+            if (ce != cudaSuccess) {
+                return fail("CondLoopRunner::build: cudaGraphAddKernelNode(rank_diag) failed", ce);
+            }
+        }
         void* args4[6] = {&st_ptr, &p_df_ids, &p_argmax, &p_tap_pos, &p_ctrl, &repeat_handle};
         cudaKernelNodeParams kp4{};
         kp4.func = reinterpret_cast<void*>(detail::k_cond_verify_and_publish);
@@ -475,7 +528,7 @@ public:
         kp4.blockDim = dim3(32u, 1u, 1u);
         kp4.kernelParams = args4;
         cudaGraphNode_t n4 = nullptr;
-        ce = cudaGraphAddKernelNode(&n4, body, &n3, 1u, &kp4);
+        ce = cudaGraphAddKernelNode(&n4, body, n3b ? &n3b : &n3, 1u, &kp4);
         if (ce != cudaSuccess) {
             return fail("CondLoopRunner::build: cudaGraphAddKernelNode(verify_and_publish) failed", ce);
         }
@@ -608,6 +661,10 @@ public:
             emit_verify();
             detail::k_cond_verify_and_publish<<<1, 32, 0, cap_stream>>>(
                 d_state_, b.d_df_ids, b.d_argmax_ids, p_tap_pos, d_ctrl_, repeat_handle);
+            if (b.d_df_cands != nullptr && b.d_rank_hist != nullptr) {
+                detail::k_cond_rank_diag<<<1, 32, 0, cap_stream>>>(
+                    b.d_argmax_ids, b.d_df_cands, b.d_rank_hist);
+            }
             if (emit_tap_ingest) {
                 emit_tap_ingest();
             }
