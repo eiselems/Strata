@@ -1,5 +1,11 @@
-> **Fork notice — `feat/glimmer-parked-conversations` (local rig fork, RTX 3090 / sm_86).**
-> This branch carries rig-specific engine work on top of the parking fork:
+> **STATUS: superseded by the official v0.2.46 release (2026-12-30).** Upstream independently fixed
+> the conversation-cache restore bug this branch worked around (#11615 SWA tail checkpoints +
+> #11186 draft-attention clamping) and made greedy-by-default official (control 0.1.98). Production
+> now runs the signed release; this branch is kept as the historical record of the local solution,
+> the divergence-position diagnostics, and the validation tooling.
+>
+> **Original fork notice — `feat/glimmer-parked-conversations` (local rig fork, RTX 3090 / sm_86).**
+> This branch carried rig-specific engine work on top of the parking fork:
 >
 > - **Conversation-cache divergence logging** — every cache-reuse decision logs the exact divergence position and reason (silent full re-reads made cache misses invisible before).
 > - **Draft-watermark bypass** — when only the draft ring cannot serve a prompt's tail, the match is kept and draft taps are re-read from the divergence. Drafts are always re-verified against the target, so this changes rounds-to-answer, never output bytes. A near-end divergence on a 101k-token conversation now resumes in ~1.3 s instead of silently re-reading everything (~81 s).
