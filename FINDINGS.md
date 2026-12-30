@@ -222,3 +222,32 @@ turn3 near-end divergence 101,412 reused (1.3 s, was 0/81 s).
 
 GitHub: fork published at github.com/eiselems/Strata (default branch
 feat/glimmer-parked-conversations, commit 405e0dd5f README + 3ef3692ca engine patch).
+
+## UPGRADED to v0.2.46 official (2026-12-30 ~08:40) — local build retired
+
+Origin (niko1221/strata, the ACTIVE upstream) released v0.2.45/v0.2.46 (engine 0.1.97/0.1.98,
+control 0.1.98) with 646 commits since our Dec 24 base. Pivotal discoveries:
+
+- #11615 (Dec 25, in 0.1.97): 2-slot zero-VRAM host-RAM SWA tail checkpoints - rollbacks past
+  the SWA ring restore the exact window instead of wiping the cache. OUR EXACT BUG, fixed
+  upstream independently, with a better mechanism than our draft-watermark bypass.
+- #11186: draft KV ring eviction clamps draft attention instead of wiping the prefix cache -
+  our bypass, implemented upstream at the attention level.
+- Divergence-position logging now exists natively in 0.1.97 ("prompt diverges at token N ...
+  SWA ring reaches only to token M"). Our logging contribution: superseded.
+- Control 0.1.98 serve layer documents greedy-by-default officially ("an absent temperature
+  keeps the engine's default, which is greedy"). Our serve patch: superseded.
+- Draft ring grew 2,080 -> 4,096 in 0.1.97.
+
+Deployment: updater repaired our damaged 0.1.97 folder automatically and installed clean;
+production = control 0.1.98 + engine 0.1.97 signed. Local 0.1.98 build + 0.1.92.1/0.1.98 pins
+removed; upstream binaries backed up in the dev tree.
+
+Production validation on v0.2.46: cache test turn2 101,400 reused (1.0 s), turn3 near-end
+divergence 101,412 reused (0.8 s - better than our patched build's 1.3 s); bench 2,053.7
+prefill / 474.7 decode / 93.5% acceptance; VRAM 22,954 MiB; vision reader works (zero
+warnings - the earlier 0.1.97 vision failure was our damaged folder, not the release).
+
+Fork status: eiselems/Strata remains as the historical record of the local patch lineage;
+superseded upstream-side. Tundra (alesha's successor repo, active) is the future migration
+target if/when needed.
