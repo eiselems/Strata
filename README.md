@@ -1,3 +1,13 @@
+> **Fork notice — `feat/glimmer-parked-conversations` (local rig fork, RTX 3090 / sm_86).**
+> This branch carries rig-specific engine work on top of the parking fork:
+>
+> - **Conversation-cache divergence logging** — every cache-reuse decision logs the exact divergence position and reason (silent full re-reads made cache misses invisible before).
+> - **Draft-watermark bypass** — when only the draft ring cannot serve a prompt's tail, the match is kept and draft taps are re-read from the divergence. Drafts are always re-verified against the target, so this changes rounds-to-answer, never output bytes. A near-end divergence on a 101k-token conversation now resumes in ~1.3 s instead of silently re-reading everything (~81 s).
+> - **Dormant `GLIMMER_SWA_RING_EXTRA` / `GLIMMER_DRAFT_RING_EXTRA` retention knobs** — off by default; an A/B byte-identical gate showed the SWA one is not yet output-neutral (kernel audit pending).
+> - **`GLIMMER_TREE_DIAG` drafter rank instrumentation** (env-gated) plus `quality_gate.py` (byte-identical gate runner) and `cache_reuse_test.py` (three-turn cache-reuse validation).
+>
+> Findings log: `FINDINGS.md`. Baseline binaries for rollback: `strata-glimmer.bak-*`.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
