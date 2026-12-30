@@ -194,3 +194,31 @@ whole 236k prefix worthless -> full re-prefill + acceptance collapse (63% -> 15-
 68-93 t/s). My synthetic two-turn test failed for the same class of reason (replayed content
 only, dropped 200 reasoning tokens). Fork/PR opportunity: prefix-truncated cache reuse - reuse
 the KV up to the divergence point instead of demanding exact full-prefix continuation.
+
+## DEPLOYED to production (2026-12-30 ~01:45)
+
+The patched build is registered as shape-engine 0.1.98-linux-x86_64-cuda-cuda13-local
+(components/shapes/glimmer/engine/) and selected via the shape-root pin file
+(shapes/glimmer/engine/.updates/state.json -> {"engine": {"pinned": ...}}). The launcher is
+unchanged: `strata launch` rewrites the run config each start and resolves
+"component:strata-glimmer" -> pinned newest.
+
+Component-store mechanics learned the hard way:
+- resolve() NEVER picks local builds by itself (only via the pin; candidates exclude local).
+- verify(full=True) at start hashes every manifest-listed file AND checks recorded byte sizes
+  (files entries carry "bytes"; a hand-edited manifest must update both sha256 and bytes).
+- Signed release folders (0.1.94/0.1.97) carry detached signatures over their manifests -
+  editing a manifest breaks the signature -> folder skipped. Release folders must not be
+  hand-edited; register local builds as their own versioned folder + pin.
+- `--engine-path` on `strata launch` is hy4-flash-launcher-only.
+
+Rollback: the upstream binaries are backed up in the dev tree
+(strata-glimmer.bak-0.1.92.1-baseline, .bak-0.1.94-upstream, .bak-0.1.97-upstream);
+rollback = clear the pin file + `strata components use newest`.
+
+Production validation: quality gate 8/8 byte-identical vs baseline fork build; 30k bench
+2,032 prefill / 475.6 decode / 93.4% acceptance; cache test turn2 101,400 reused (1.1 s),
+turn3 near-end divergence 101,412 reused (1.3 s, was 0/81 s).
+
+GitHub: fork published at github.com/eiselems/Strata (default branch
+feat/glimmer-parked-conversations, commit 405e0dd5f README + 3ef3692ca engine patch).
